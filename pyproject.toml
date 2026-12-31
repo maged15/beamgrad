@@ -9,13 +9,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "beamgrad"
 dynamic = ["version", "dependencies"]  # setup.py: VERSION, and torch (pinned in release wheels)
-description = "Differentiable beam search for PyTorch: exact beam search forward, surrogate gradients backward, native on CPU and CUDA."
+description = "Differentiable beam search for PyTorch: exact search with surrogate gradients, value/verifier-guided decoding and Hugging Face generation, native on CPU and CUDA."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Maged Amr" }]
 requires-python = ">=3.10"
-keywords = ["beam search", "differentiable", "pytorch", "cuda", "sequence generation", "surrogate gradients"]
+keywords = [
+    "beam search",
+    "differentiable",
+    "pytorch",
+    "cuda",
+    "jax",
+    "sequence generation",
+    "surrogate gradients",
+    "guided decoding",
+    "value-guided search",
+    "verifier-guided decoding",
+    "minimum risk training",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

@@ -1,7 +1,8 @@
 # beamgrad
 
 **Differentiable beam search for PyTorch.** Exact beam search forward,
-surrogate gradients backward, native on CPU and CUDA.
+surrogate gradients backward, value/verifier-guided decoding, native on CPU
+and CUDA.
 
 [![CI](https://github.com/maged15/beamgrad/actions/workflows/ci.yml/badge.svg)](https://github.com/maged15/beamgrad/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/maged15/beamgrad)](https://github.com/maged15/beamgrad/releases/latest)
@@ -68,6 +69,26 @@ normalised on the fly, so no `[B, T, K, V]` tensor of log-probabilities is
 built, and the gradient flows through the log-softmax. float16 and bfloat16
 rows are read as they are.
 
+## Guided decoding
+
+A value model or process reward model can steer the search. Pass its
+token-level scores as guidance: they are added to the log-probabilities
+before the search, the search stays exact on the guided scores, and the
+gradient flows through both the model and the guide
+([docs/training.md](docs/training.md#guided-decoding)).
+
+```python
+result = beamgrad.beam_search(
+    step, options, max_steps=T, batch_size=B,
+    guidance_fn=value_head_scores,      # [B, K, V] scores per step, e.g. from a value head
+    guidance_scale=0.5,                 # 0 is the plain search
+)
+# result.scores: guided scores, differentiable w.r.t. the model and the value head
+```
+
+With precomputed rows, pass `guidance=g, guidance_scale=...` to
+`final_scores`, `decode`, `search` or `beamgrad.jax.final_scores`.
+
 ## Features
 
 - **Exact beam search.** GNMT length penalty, EOS handling (finished beams are
@@ -89,6 +110,12 @@ rows are read as they are.
   minimum-risk training. `beamgrad.estimators` has smoother surrogates:
   softmax over the selected beams, and a relaxed top-k that also sends
   gradient to candidates the search pruned.
+- **Guided decoding.** Token-level guidance scores (a value model, a process
+  reward model, a log-prior) are added to the log-probabilities before the
+  search — `guidance` on `final_scores`, `decode`, `search` and
+  `beamgrad.jax.final_scores`, or `guidance_fn` on `beam_search` — and the
+  scores stay differentiable through both the model and the guide
+  ([docs/training.md](docs/training.md#guided-decoding)).
 - **Drives real models.** `beam_search` runs an autoregressive model inside
   the search, one step at a time, reordering its cache by each beam's parent.
   On Qwen2.5-0.5B and Qwen3-0.6B, with EOS suppressed and
@@ -226,7 +253,7 @@ The complete version, with error handling, is
 |---|---|
 | [docs/installation.md](docs/installation.md) | wheels, compatibility matrix, building from source |
 | [docs/algorithm.md](docs/algorithm.md) | what the forward and backward passes compute |
-| [docs/training.md](docs/training.md) | training through the search: gradient, memory modes, losses, estimators, experiment |
+| [docs/training.md](docs/training.md) | training through the search: gradient, memory modes, losses, estimators, guided decoding, experiment |
 | [docs/python.md](docs/python.md) | Python API reference |
 | [docs/c-api.md](docs/c-api.md) | C API reference, CUDA C API, ABI policy |
 | [docs/cuda.md](docs/cuda.md) | CUDA engine design, limits, testing without a GPU |
@@ -235,6 +262,7 @@ The complete version, with error handling, is
 | [examples/](examples) | quickstart, training a model through beam search, C usage |
 | [experiments/multi30k](experiments/multi30k) | a controlled training experiment (En→De translation) |
 | [experiments/qwen-multi30k](experiments/qwen-multi30k) | the same with a fully fine-tuned LLM, against a `generate()`-based pipeline |
+| [experiments/guided-search](experiments/guided-search) | a synthetic check of value-guided decoding |
 
 ## Scope and limitations
 
@@ -242,6 +270,9 @@ The complete version, with error handling, is
   selection and do not model how the selection itself would change; only
   `estimators.relaxed_topk` relaxes the selection
   ([what beamgrad is and isn't](docs/algorithm.md#what-beamgrad-is-and-isnt)).
+- Guidance is additive and the search stays hard: a guide changes which beams
+  win, it is not a soft selection, and the guided score is not a calibrated
+  probability.
 - Through the steps (the default), the model's graph for every step is kept
   until the backward pass, as with any backpropagation through generation.
   `rescore_fn` avoids this at the cost of one teacher-forced pass, and the
