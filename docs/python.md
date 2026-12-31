@@ -90,7 +90,7 @@ token's log-probability; that shift is a constant, so gradients are unchanged.
 Values in `(0, 1]` disable it: unlike `transformers`' `repetition_penalty`,
 values below 1 do not favour repeated tokens.
 
-## `final_scores(log_probs, options, steps=None, *, from_logits=False)`
+## `final_scores(log_probs, options, steps=None, *, from_logits=False, guidance=None, guidance_scale=1.0)`
 
 Runs beam search and returns the final scores, best beam first, with
 gradients.
@@ -105,6 +105,16 @@ the number of steps to decode for each example, for variable-length batches;
 each entry must be in `[1, T]` (checked by the operator, which raises
 `ValueError`). `from_logits=True` takes logits instead of log-probabilities
 (see above).
+
+`guidance` is an optional tensor of guidance scores, the same shape as
+`log_probs`: a token-level value model's scores, a process reward model's
+log-potentials, or a log-prior. The search ranks `log_probs + guidance_scale *
+guidance` (computed in float32; needs log-probabilities, so it cannot be
+combined with `from_logits=True`), and the returned scores are those of the
+guided search. Their gradient flows through the sum to both `log_probs` and
+`guidance`: `guidance_scale / penalty(length)` at every step on the beam's
+path ([algorithm.md](algorithm.md#guidance-scores-guidance-guidance_fn)).
+`guidance_scale` defaults to 1.0 and can be negative.
 
 The backward pass returns the gradient of each final score along the path
 that produced it; see [algorithm.md](algorithm.md#backward-surrogate-gradients).
@@ -124,13 +134,14 @@ loss.backward()
 ```
 
 With a model whose rows depend on the beams chosen so far, use
-[`beam_search`](#beam_searchstep_fn-options-max_steps--batch_size1-devicenone---beamsearchresult)
+[`beam_search`](#beam_searchstep_fn-options-max_steps--batch_size1-devicenone-rescore_fnnone-guidance_fnnone-guidance_scale10-return_log_probsnone---beamsearchresult)
 instead.
 
-## `decode(log_probs, options, steps=None, *, from_logits=False) -> BeamSearchOutput`
+## `decode(log_probs, options, steps=None, *, from_logits=False, guidance=None, guidance_scale=1.0) -> BeamSearchOutput`
 
-The same search, returning the whole trace as a named tuple.
-The leading `[B]` dimension is absent for unbatched input.
+The same search as `final_scores`, returning the whole trace as a named tuple.
+The leading `[B]` dimension is absent for unbatched input. It takes the same
+`guidance` and `guidance_scale` arguments.
 
 When `log_probs` requires grad, the four score fields (`final_scores`,
 `final_raw_scores`, `scores` and `raw_scores`) are differentiable: each
@@ -167,7 +178,7 @@ trace = beamgrad.decode(x, options)
 best = beamgrad.backtrack(trace)[:, 0]    # [B, T] best hypothesis per example
 ```
 
-## `beam_search(step_fn, options, max_steps, *, batch_size=1, device=None, rescore_fn=None, return_log_probs=None) -> BeamSearchResult`
+## `beam_search(step_fn, options, max_steps, *, batch_size=1, device=None, rescore_fn=None, guidance_fn=None, guidance_scale=1.0, return_log_probs=None) -> BeamSearchResult`
 
 Beam search over a model's next-token distributions, for autoregressive models
 whose rows at step `t` depend on the beams chosen at step `t - 1`. Each step
@@ -203,7 +214,7 @@ hypothesis and only slot 0 is read.
 | `sequences` | `[B, K, max_steps]` int64 | each final beam's tokens, `-1` past its length |
 | `lengths`, `raw_scores` | `[B, K]` | hypothesis lengths and cumulative log-probabilities |
 | `trace` | `BeamSearchOutput` | the per-step trace, as `decode(torch.stack(step_log_probs, 1), options)` returns it |
-| `step_log_probs` | `T × [B, K, V]` | the tensors `step_fn` returned (not copied); empty when not kept |
+| `step_log_probs` | `T × [B, K, V]` | the rows the search ranked: the tensors `step_fn` returned (not copied), or the guided rows when `guidance_fn` is given; empty when not kept |
 
 `scores` equals `final_scores(torch.stack(step_log_probs, 1), options)`, with
 the same gradient. Each beam is differentiated along its own path with the
@@ -226,6 +237,17 @@ and the pass can use activation checkpointing. See
 [training.md](training.md#memory-three-ways-to-take-the-gradient) for
 measurements and trade-offs.
 
+With `guidance_fn`, the search is the guided one: `guidance_fn(beams)` is
+called after `step_fn` with the same `BeamState`, and returns `[B, K, V]`
+guidance scores (a token-level value model's scores, a process reward
+model's log-potentials, a log-prior). The step's rows become `rows +
+guidance_scale * guidance_fn(beams)` in float32; `scores` are the guided
+search's, and the gradient flows through the sum to whatever produced the
+rows and the guidance. `step_log_probs` keep the guided rows. It cannot be
+combined with `rescore_fn`, and it needs the rows' graph (not with
+`return_log_probs` alone — see
+[training.md](training.md#guided-decoding) for a value-head example).
+
 ```python
 def step(beams):                                   # an RNN whose hidden states follow the beams
     global hidden
@@ -242,7 +264,7 @@ result = beamgrad.beam_search(step, options, max_steps=20, batch_size=B)
 [`examples/train_lm.py`](../examples/train_lm.py) trains such a model so that
 reference sequences win the search by a margin.
 
-## `search(log_probs, options, steps=None, *, from_logits=False) -> BeamSearchResult`
+## `search(log_probs, options, steps=None, *, from_logits=False, guidance=None, guidance_scale=1.0) -> BeamSearchResult`
 
 `final_scores` and `decode` in one decode, returned as a `BeamSearchResult`,
 for rows that are already a `[B, T, K, V]` (or `[T, K, V]`) tensor.
@@ -252,6 +274,9 @@ losses and estimators below accept it like `beam_search`'s result.
 With `from_logits=True`, `step_log_probs` is empty (the log-probabilities are
 never materialised); the estimators, which read them, then need
 `log_softmax(logits)` passed without `from_logits`.
+With `guidance`, the search ranks `log_probs + guidance_scale * guidance` and
+`step_log_probs` are views of the guided (float32) rows, so the estimators
+read the rows the trace came from.
 
 ## `sequence_scores(token_log_probs, lengths, options) -> Tensor`
 
@@ -357,10 +382,11 @@ failing later with undefined symbols.
 import beamgrad.jax
 scores = beamgrad.jax.final_scores(log_probs, beamgrad.BeamOptions(beam_size=4), steps=None)
 scores = beamgrad.jax.final_scores(logits, beamgrad.BeamOptions(beam_size=4), from_logits=True)
+scores = beamgrad.jax.final_scores(log_probs, options, guidance=guide, guidance_scale=0.5)
 ```
 
 Same values, options and gradients as the PyTorch function (including
-`from_logits`), via a custom VJP.
+`from_logits` and `guidance`), via a custom VJP.
 Decoding runs on the host through the bundled C library (`jax.pure_callback`):
 the whole batch is decoded in one multi-threaded call, and the forward pass
 keeps the decode trace so the backward pass does not decode again. It composes

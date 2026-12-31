@@ -494,6 +494,48 @@ def length_penalty(lengths: torch.Tensor, alpha: float) -> torch.Tensor:
     return torch.ops.beamgrad.length_penalty(lengths, alpha)
 
 
+def _guided(
+    log_probs: torch.Tensor,
+    guidance: torch.Tensor | None,
+    guidance_scale: float,
+    *,
+    from_logits: bool,
+) -> torch.Tensor:
+    """The scores the search ranks: ``log_probs + guidance_scale * guidance``, in float32.
+
+    Everything the search does is computed in float32, so the sum is too, on the
+    input's device; gradients flow through it to the log-probabilities and to the
+    guidance. Without guidance the input is returned as it is (float16 and
+    bfloat16 rows are still read as they are).
+    """
+    scale = float(guidance_scale)
+    if guidance is None:
+        if scale != 1.0:
+            raise ValueError(f"guidance_scale is {guidance_scale!r} but no guidance was given")
+        return log_probs
+    if from_logits:
+        raise ValueError(
+            "guidance is added to log-probabilities, but from_logits=True takes logits. Normalise them first: "
+            "log_probs = torch.log_softmax(logits, -1), then call with from_logits=False"
+        )
+    if not isinstance(guidance, torch.Tensor):
+        raise TypeError(f"guidance must be a torch.Tensor, got {type(guidance).__name__}")
+    if not guidance.is_floating_point():
+        raise TypeError(f"guidance must be a floating-point tensor, got {guidance.dtype}")
+    if not isinstance(log_probs, torch.Tensor):
+        raise TypeError("log_probs must be a torch.Tensor")
+    if guidance.shape != log_probs.shape:
+        raise ValueError(
+            f"guidance must have the same shape as log_probs {tuple(log_probs.shape)}, got {tuple(guidance.shape)}"
+        )
+    if guidance.device != log_probs.device:
+        raise ValueError(
+            f"guidance must be on the same device as log_probs: guidance is on {guidance.device}, "
+            f"log_probs on {log_probs.device}"
+        )
+    return log_probs.float() + guidance.float() * scale
+
+
 def _decode_outputs(
     x: torch.Tensor,
     from_logits: bool,
@@ -510,7 +552,13 @@ def _decode_outputs(
 
 
 def final_scores(
-    log_probs: torch.Tensor, options: BeamOptions, steps: StepsLike = None, *, from_logits: bool = False
+    log_probs: torch.Tensor,
+    options: BeamOptions,
+    steps: StepsLike = None,
+    *,
+    from_logits: bool = False,
+    guidance: torch.Tensor | None = None,
+    guidance_scale: float = 1.0,
 ) -> torch.Tensor:
     """Run beam search and return the final beam scores, with surrogate gradients.
 
@@ -529,21 +577,39 @@ def final_scores(
             with the library's deterministic logsumexp), so the search is the
             one over ``log_softmax(logits)`` without materialising it, and the
             gradient flows through the log-softmax to the logits.
+        guidance: Optional guidance scores, the same shape as ``log_probs``:
+            a token-level value model's scores, a process reward model's
+            log-potentials, or a log-prior. The search ranks candidates by
+            ``log_probs + guidance_scale * guidance`` (in float32), and the
+            returned scores are those of the guided search; their gradient flows
+            through the sum, to both ``log_probs`` and ``guidance``. Needs
+            log-probabilities (not ``from_logits``).
+        guidance_scale: Multiplier of ``guidance`` (default 1.0). Negative values
+            subtract it.
 
     Returns:
         ``[K]`` or ``[B, K]`` final scores (float32), best beam first.
 
     The forward pass is exact, hard beam search. The backward pass returns the
     gradient of each final score along the path of tokens that produced it,
-    holding the beam selection fixed.
+    holding the beam selection fixed. With ``guidance``, the search is the one
+    over the guided rows, so the gradient reaches the guide along the same
+    paths, scaled by ``guidance_scale``.
     """
+    log_probs = _guided(log_probs, guidance, guidance_scale, from_logits=from_logits)
     x, steps_t, banned, unbatched = _prepare(log_probs, options, steps)
     scores = _decode_outputs(x, from_logits, steps_t, banned, options)[0]
     return scores.squeeze(0) if unbatched else scores
 
 
 def decode(
-    log_probs: torch.Tensor, options: BeamOptions, steps: StepsLike = None, *, from_logits: bool = False
+    log_probs: torch.Tensor,
+    options: BeamOptions,
+    steps: StepsLike = None,
+    *,
+    from_logits: bool = False,
+    guidance: torch.Tensor | None = None,
+    guidance_scale: float = 1.0,
 ) -> BeamSearchOutput:
     """Run beam search and return the full trace.
 
@@ -551,12 +617,13 @@ def decode(
     :class:`BeamSearchOutput` for the returned fields and
     :func:`backtrack` to recover each final beam's token sequence.
 
-    When ``log_probs`` requires grad, the scores (``final_scores``,
-    ``final_raw_scores``, ``scores``, ``raw_scores``) are differentiable: each
-    score's gradient flows along the path of tokens that produced it, holding
-    the beam selection fixed, as for :func:`final_scores` (through the
-    log-softmax with ``from_logits``).
+    When ``log_probs`` (or ``guidance``) requires grad, the scores
+    (``final_scores``, ``final_raw_scores``, ``scores``, ``raw_scores``) are
+    differentiable: each score's gradient flows along the path of tokens that
+    produced it, holding the beam selection fixed, as for
+    :func:`final_scores` (through the log-softmax with ``from_logits``).
     """
+    log_probs = _guided(log_probs, guidance, guidance_scale, from_logits=from_logits)
     x, steps_t, banned, unbatched = _prepare(log_probs, options, steps)
     B, T = x.shape[:2]
     out = _decode_outputs(x, from_logits, steps_t, banned, options)

@@ -108,6 +108,47 @@ losses that separate a reference sequence from the best competing beam
 (see [`examples/train.py`](../examples/train.py)), expected-risk objectives
 over the beam, and sequence-level distillation.
 
+### Guidance scores (`guidance`, `guidance_fn`)
+
+A value or verifier model can steer the search: value-guided decoding
+(Wang et al. 2025, arXiv:2505.17373), process-reward-guided beam search, or
+any token-level prior. beamgrad takes the guide as `guidance` scores with the
+same shape as `log_probs` (or a `guidance_fn` returning them at each step) and
+adds them to the rows before the search:
+
+```
+z[t, k, v] = log_probs[t, k, v] + guidance_scale * guidance[t, k, v]
+```
+
+in float32, on the rows' device. The forward pass is then exactly the hard
+beam search above, run on `z`: EOS handling, length penalty, constraints, tie
+order and the final scores are the search's on `z`. So `final_scores(x,
+options, guidance=g, guidance_scale=s)` equals `final_scores(x + s * g,
+options)` bit for bit, and a zero guide is a no-op.
+
+The backward pass applies the formulas above to `z`:
+
+```
+d final[k] / d log_probs[t, p_t, v_t] = 1 / penalty(length_k)
+d final[k] / d guidance[t, p_t, v_t]  = guidance_scale / penalty(length_k)
+```
+
+for every step on beam `k`'s path, and zero elsewhere: both the model and the
+guide receive the path gradient of the guided scores. `search` and
+`beam_search` keep the guided rows `z` in `step_log_probs`, so the losses and
+estimators read the rows the trace came from. A guide needs log-probabilities:
+`from_logits=True` takes logits, and `log_softmax(logits) + s * guidance` is
+not the log-softmax of shifted logits, so it raises `ValueError` (take the
+log-softmax first).
+
+Guidance is additive: the search still maximises a score, so a guide shapes
+which hypotheses win, it does not constrain them. `-inf` in a guide forbids a
+token (like `-inf` in `log_probs`); NaN and `+inf` in a row the search reads
+fail input validation when it is enabled. Because the guide is part of the
+score, a reference scored without it is not on the same scale as guided beams
+(`losses.structured_margin`, `sequence_scores`): add the guide's values along
+the reference's path if you compare them.
+
 ### Additional surrogates (C ABI and `beamgrad.estimators`)
 
 The C library (`dbs_decode` / `dbs_backward`) additionally exposes two smooth
@@ -208,3 +249,11 @@ that were actually selected.
   differentiable and soft beams feed the next step. beamgrad does not relax
   the search. `relaxed_topk` relaxes only the membership weights that a loss
   sees.
+- *Guided decoding.* Wang et al., "Value-Guided Search for Efficient
+  Chain-of-Thought Reasoning in Language Models", 2025 (arXiv:2505.17373)
+  trains a token-level value model on rollout outcomes and uses it to guide
+  decoding; process reward models guide beam search at step boundaries.
+  beamgrad's `guidance` adds such token-level scores to the log-probabilities
+  inside the exact search above, and keeps the gradient through the guide
+  ([training.md](training.md#guided-decoding),
+  [`experiments/guided-search`](../experiments/guided-search)).

@@ -160,6 +160,70 @@ been pruned. `relaxed_topk` does not support n-gram blocking or repetition
 penalties. It needs the rows, so run `beam_search` through the steps or use
 `beamgrad.search`.
 
+## Guided decoding
+
+`guidance` scores steer the search without changing the model. They have the
+same shape as `log_probs` and are added to them before the search, in float32:
+`z = log_probs + guidance_scale * guidance`. The search is the exact one on
+`z` (EOS handling, length penalty, constraints), and the scores' gradient
+flows to both the model and the guide ([algorithm.md](algorithm.md#guidance-scores-guidance-guidance_fn)).
+
+A **token-level value model** is the usual guide: a head that scores, for
+every candidate next token, the prefix that token would extend — a value model
+as in value-guided search (Wang et al., 2025, arXiv:2505.17373), a process
+reward model's log-potentials, or a token-level reward. Run the model and the
+value head in one forward pass and hand the search both:
+
+```python
+saved = {}
+
+def step(beams):
+    rows, hidden = forward(beams)                   # your forward pass: rows [B, K, V], hidden states
+    saved["guide"] = value_head(hidden)             # [B, K, V] token-level scores
+    return rows                                     # [B, K, V] log-probabilities
+
+result = beamgrad.beam_search(
+    step, options, max_steps=64, batch_size=B,
+    guidance_fn=lambda beams: saved["guide"],       # called after step, with the same BeamState
+    guidance_scale=0.5,
+)
+```
+
+`guidance_fn` cannot be combined with `rescore_fn`: re-scoring sees only the
+final beams' log-probabilities, not the guided rows. With precomputed rows,
+pass `guidance=` to `final_scores`, `decode`, `search` or
+`beamgrad.jax.final_scores` instead.
+
+How to use it:
+
+- **Pick the scale on validation data.** `guidance_scale=0` is the plain
+  search, and at large scales the search maximises the guide alone and the
+  beams can collapse to high-guide gibberish. Judge the returned beams by the
+  task metric (accuracy, BLEU, pass rate), not by the guided score: the score
+  is the objective being optimised, and verifier-guided search can
+  overestimate. `-inf` in a guide is a hard ban on a token; the rest is a
+  trade-off.
+- **A guide is part of the score.** `result.scores` are guided scores, so a
+  reference scored without the guide is not on the same scale
+  (`sequence_scores`, `losses.structured_margin`); add the guide along the
+  reference's path if you compare them. `result.step_log_probs` are the guided
+  rows, so `losses.minimum_risk` and the estimators work unchanged.
+- **Training a guide.** A value head can be fitted ahead of time on outcome
+  labels: label each prefix of a sampled or beam trajectory by whether its
+  completion was correct, and fit a token-level classifier (the recipe in
+  Wang et al., 2025). It can also be trained through the search it guides:
+  `result.scores` are differentiable w.r.t. `guidance` along each selected
+  beam's path (scaled by `guidance_scale / penalty`), so any loss on the
+  guided beams trains the guide — for example
+  `-(correct * result.scores).sum(-1).mean()` raises the guide on the paths of
+  beams that turned out correct. That selection is held fixed, as for the
+  model. To reach candidates the search pruned, use `estimators.relaxed_topk`,
+  which reads the guided rows.
+- **What it does not do.** Guidance changes which hypotheses the search
+  prefers; it does not make the search soft, and the returned beams are still
+  `K` hard beams of the guided score. Evaluation-time search with a guide is
+  inference, not training; the score is not a calibrated probability.
+
 ## A training loop
 
 A sequence-to-sequence model whose decoder keeps a key/value cache.

@@ -20,7 +20,7 @@ from typing import NamedTuple
 import torch
 
 from ._options import INT32_MAX, BeamOptions, _is_int
-from ._torch import BeamSearchOutput, StepsLike, _decode_outputs, _prepare, backtrack, length_penalty
+from ._torch import BeamSearchOutput, StepsLike, _decode_outputs, _guided, _prepare, backtrack, length_penalty
 
 
 class BeamState(NamedTuple):
@@ -56,10 +56,12 @@ class BeamSearchResult(NamedTuple):
     lengths: torch.Tensor  # [B, K] int64 hypothesis lengths
     raw_scores: torch.Tensor  # [B, K] cumulative log-probabilities; differentiable from search(), not beam_search()
     trace: BeamSearchOutput  # the per-step trace, as decode(torch.stack(step_log_probs, 1), options) returns it
-    step_log_probs: tuple[torch.Tensor, ...]  # the T [B, K, V] tensors step_fn returned, or () (see return_log_probs)
+    # the T [B, K, V] rows the search ranked, or () (see return_log_probs); with guidance_fn they are the guided rows
+    step_log_probs: tuple[torch.Tensor, ...]
 
 
 StepFunction = Callable[[BeamState], torch.Tensor]
+GuidanceFunction = Callable[[BeamState], torch.Tensor]
 
 
 class _PathScores(torch.autograd.Function):
@@ -141,6 +143,8 @@ def beam_search(
     batch_size: int = 1,
     device: torch.device | str | None = None,
     rescore_fn: RescoreFunction | None = None,
+    guidance_fn: GuidanceFunction | None = None,
+    guidance_scale: float = 1.0,
     return_log_probs: bool | None = None,
 ) -> BeamSearchResult:
     """Beam search over a model's next-token distributions, with surrogate gradients.
@@ -198,10 +202,22 @@ def beam_search(
         device: Device of the state tensors passed to ``step_fn``. By default
             they start on the CPU and follow the device of the first rows.
         rescore_fn: Take gradients by re-scoring the final beams (see above).
+        guidance_fn: Optional guidance scores for each step, called with the same
+            :class:`BeamState` as ``step_fn`` and returning ``[B, K, V]`` scores
+            (a token-level value model's scores, a process reward model's
+            log-potentials, a log-prior). The step's rows become ``rows +
+            guidance_scale * guidance_fn(state)`` in float32: the search ranks
+            candidates by the guided scores, ``scores`` are those of the guided
+            search, and the gradient flows through the sum to whatever produced
+            the rows and the guidance. Cannot be combined with ``rescore_fn``
+            (the re-scoring pass only sees the final beams' log-probabilities).
+        guidance_scale: Multiplier of ``guidance_fn``'s scores (default 1.0).
+            Negative values subtract them.
         return_log_probs: Keep every step's rows in ``step_log_probs``. By
             default they are kept when the rows carry an autograd graph (which
             holds them anyway) and dropped otherwise, so that inference only
-            ever holds one step's rows.
+            ever holds one step's rows. With ``guidance_fn`` the kept rows are
+            the guided ones the search ranked.
 
     Returns:
         :class:`BeamSearchResult`.
@@ -210,8 +226,21 @@ def beam_search(
         raise TypeError(f"options must be a beamgrad.BeamOptions, got {type(options).__name__}")
     max_steps = _check_int("max_steps", max_steps, 1)
     batch_size = _check_int("batch_size", batch_size, 1)
+    guidance_scale = float(guidance_scale)
+    if guidance_fn is None:
+        if guidance_scale != 1.0:
+            raise ValueError(f"guidance_scale is {guidance_scale!r} but no guidance_fn was given")
+    else:
+        if not callable(guidance_fn):
+            raise TypeError("guidance_fn must be callable")
+        if rescore_fn is not None:
+            raise ValueError(
+                "guidance_fn cannot be combined with rescore_fn: re-scoring sees only the final beams' "
+                "log-probabilities, not the guided rows. Run without rescore_fn (the rows' graphs are kept), "
+                "or re-score the returned beams yourself with the guide's contribution added"
+            )
     if rescore_fn is None:
-        return _search(step_fn, options, max_steps, batch_size, device, return_log_probs)
+        return _search(step_fn, options, max_steps, batch_size, device, return_log_probs, guidance_fn, guidance_scale)
     with torch.no_grad():
         result = _search(step_fn, options, max_steps, batch_size, device, bool(return_log_probs))
     return _rescore(result, rescore_fn, options)
@@ -256,7 +285,13 @@ def sequence_scores(token_log_probs: torch.Tensor, lengths: torch.Tensor, option
 
 
 def search(
-    log_probs: torch.Tensor, options: BeamOptions, steps: StepsLike = None, *, from_logits: bool = False
+    log_probs: torch.Tensor,
+    options: BeamOptions,
+    steps: StepsLike = None,
+    *,
+    from_logits: bool = False,
+    guidance: torch.Tensor | None = None,
+    guidance_scale: float = 1.0,
 ) -> BeamSearchResult:
     """Beam search over precomputed ``[B, T, K, V]`` rows: scores and trace from one decode.
 
@@ -270,7 +305,14 @@ def search(
     ``step_log_probs`` is then empty: the rows' log-probabilities are never
     materialised, and :mod:`beamgrad.estimators`, which read them, need
     ``log_softmax(logits)`` passed without ``from_logits`` instead.
+
+    With ``guidance`` (see :func:`beamgrad.final_scores`) the search ranks
+    ``log_probs + guidance_scale * guidance``, and ``step_log_probs`` are the
+    guided rows the search ranked (views of the float32 sum, not of the input),
+    so the estimators read the same rows the trace came from. The gradient of
+    ``scores`` flows through them to both ``log_probs`` and ``guidance``.
     """
+    log_probs = _guided(log_probs, guidance, guidance_scale, from_logits=from_logits)
     x, steps_t, banned, unbatched = _prepare(log_probs, options, steps)
     B, T = x.shape[:2]
     final, final_raw, final_lengths, tokens, parents, lengths, scores, raw_scores, from_logprob, _ = _decode_outputs(
@@ -334,6 +376,8 @@ def _search(
     batch_size: int,
     device: torch.device | str | None,
     return_log_probs: bool | None,
+    guidance_fn: GuidanceFunction | None = None,
+    guidance_scale: float = 1.0,
 ) -> BeamSearchResult:
     B, K = batch_size, options.beam_size
     keep_rows = torch.is_grad_enabled() if return_log_probs is None else return_log_probs
@@ -387,6 +431,22 @@ def _search(
             raise ValueError(
                 f"step_fn returned log-probs on {lp.device}, but the beam state is on {state_device} (see `device`)"
             )
+        if guidance_fn is not None:
+            guide = guidance_fn(state)
+            if not isinstance(guide, torch.Tensor) or not guide.is_floating_point():
+                raise TypeError("guidance_fn must return a floating-point tensor of guidance scores")
+            if guide.shape != lp.shape:
+                raise ValueError(
+                    f"guidance_fn must return [B, K, V] = {tuple(lp.shape)} guidance scores, got {tuple(guide.shape)}"
+                )
+            if guide.device != lp.device:
+                raise ValueError(
+                    f"guidance_fn returned guidance on {guide.device}, but the step's rows are on {lp.device}: "
+                    "they must be on the same device"
+                )
+            # The guided rows the search ranks, in float32 like the engine's own
+            # arithmetic; the gradient reaches both the rows and the guidance.
+            lp = lp.float() + guide.float() * guidance_scale
         if keep_rows:
             rows.append(lp)
         steps_run += 1

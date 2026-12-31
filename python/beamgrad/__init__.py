@@ -20,6 +20,12 @@ are already computed: scores, sequences and trace from one decode.
 ``beamgrad.losses`` has training objectives on such a result (structured
 margin, minimum risk) and ``beamgrad.estimators`` smoother surrogates of it
 (selected-beam softmax, relaxed top-k).
+
+Guided decoding adds token-level guidance scores (a value model, a process
+reward model) to the log-probabilities before the search: ``guidance=`` on
+``final_scores``, ``decode``, ``search`` and ``beamgrad.jax.final_scores``,
+``guidance_fn=`` on ``beam_search``. The search stays exact on the guided
+scores, and the gradient reaches both the model and the guide.
 """
 
 from . import estimators, losses
