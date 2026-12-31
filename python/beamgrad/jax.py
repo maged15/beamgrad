@@ -181,16 +181,26 @@ def _steps_array(steps, batch: int, max_steps: int):
 
 
 def final_scores(
-    log_probs, options: BeamOptions, steps=None, lib_path: str | None = None, *, from_logits: bool = False
+    log_probs,
+    options: BeamOptions,
+    steps=None,
+    lib_path: str | None = None,
+    *,
+    from_logits: bool = False,
+    guidance=None,
+    guidance_scale: float = 1.0,
 ):
     """Final beam scores for ``[T, K, V]`` or ``[B, T, K, V]`` log-probabilities.
 
     Same semantics, options and gradients as :func:`beamgrad.final_scores`,
-    including ``steps`` (``[B]`` steps per example, batched input only) and
+    including ``steps`` (``[B]`` steps per example, batched input only),
     ``from_logits`` (the rows are logits, normalised on the fly, with the
-    gradient through the log-softmax). NaN or ``+inf`` in a row the search
-    reads fails the call when ``options.validate_inputs`` is set (inside
-    ``jit``, JAX reports the error raised by the host callback).
+    gradient through the log-softmax) and ``guidance`` / ``guidance_scale``
+    (scores added to the log-probabilities before the search; gradients flow
+    to both, and as with the PyTorch API a guide needs log-probabilities, not
+    ``from_logits``). NaN or ``+inf`` in a row the search reads fails the call
+    when ``options.validate_inputs`` is set (inside ``jit``, JAX reports the
+    error raised by the host callback).
     """
     if not isinstance(options, BeamOptions):
         raise TypeError(f"options must be a beamgrad.BeamOptions, got {type(options).__name__}")
@@ -199,6 +209,26 @@ def final_scores(
     unbatched = log_probs.ndim == 3
     if unbatched and steps is not None:
         raise ValueError("steps is only supported for batched [B, T, K, V] input")
+    scale = float(guidance_scale)
+    guide = None
+    if guidance is None:
+        if scale != 1.0:
+            raise ValueError(f"guidance_scale is {guidance_scale!r} but no guidance was given")
+    else:
+        if from_logits:
+            raise ValueError(
+                "guidance is added to log-probabilities, but from_logits=True takes logits. Normalise them first: "
+                "log_probs = jax.nn.log_softmax(logits, -1), then call with from_logits=False"
+            )
+        guide = jnp.asarray(guidance)
+        if not jnp.issubdtype(guide.dtype, jnp.floating):
+            raise TypeError(f"guidance must be a floating-point array, got {guide.dtype}")
+        if guide.shape != log_probs.shape:
+            raise ValueError(
+                f"guidance must have the same shape as log_probs {tuple(log_probs.shape)}, got {tuple(guide.shape)}"
+            )
+        if unbatched:
+            guide = guide[None]
     x = log_probs[None] if unbatched else log_probs
     B, T, K, V = x.shape
     if K != options.beam_size:
@@ -206,6 +236,8 @@ def final_scores(
     options.eos_ids(V)  # checks the EOS tokens against the vocabulary
     options.banned_ids(V)  # checks the banned ids against the vocabulary
     x = x.astype(jnp.float32)  # differentiable: gradients return in the input dtype
+    if guide is not None:  # the guided rows the search ranks, in float32 like the engine's arithmetic
+        x = x + guide.astype(jnp.float32) * jnp.float32(scale)
 
     from_logits = bool(from_logits)
     trace_shapes = (

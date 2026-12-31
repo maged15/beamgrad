@@ -102,6 +102,43 @@ def test_step_counts_beyond_int32_are_rejected():
 
 
 @pytest.mark.parametrize("shape", [(5, 3, 11), (2, 5, 3, 11)])
+def test_guidance_matches_torch(shape):
+    x = random_log_probs(*shape, seed=21)
+    g = np.random.default_rng(22).normal(size=shape).astype(np.float32) * 0.7
+    options = BeamOptions(beam_size=3, eos_token=2, length_penalty_alpha=0.4)
+    weights = np.linspace(-1.0, 1.0, 3, dtype=np.float32)
+
+    def loss(y, u):
+        return (bjax.final_scores(y, options, guidance=u, guidance_scale=0.6) * weights).sum()
+
+    value, (grad_x, grad_g) = jax.value_and_grad(loss, argnums=(0, 1))(jnp.asarray(x), jnp.asarray(g))
+    xt = torch.from_numpy(x).requires_grad_(True)
+    gt = torch.from_numpy(g).requires_grad_(True)
+    expected = (beamgrad.final_scores(xt, options, guidance=gt, guidance_scale=0.6) * torch.from_numpy(weights)).sum()
+    expected.backward()
+    np.testing.assert_array_equal(np.float32(value), np.float32(expected.item()))
+    np.testing.assert_array_equal(np.asarray(grad_x), xt.grad.numpy())
+    np.testing.assert_array_equal(np.asarray(grad_g), gt.grad.numpy())
+    # Under jit too.
+    jitted = jax.jit(jax.grad(loss, argnums=(0, 1)))(jnp.asarray(x), jnp.asarray(g))
+    np.testing.assert_array_equal(np.asarray(jitted[0]), xt.grad.numpy())
+    np.testing.assert_array_equal(np.asarray(jitted[1]), gt.grad.numpy())
+
+
+def test_guidance_errors():
+    x = jnp.asarray(random_log_probs(3, 2, 8, seed=23))
+    options = BeamOptions(beam_size=2)
+    with pytest.raises(ValueError, match="log-probabilities"):
+        bjax.final_scores(x, options, from_logits=True, guidance=jnp.zeros_like(x))
+    with pytest.raises(ValueError, match="same shape"):
+        bjax.final_scores(x, options, guidance=jnp.zeros((2, 3, 2, 8)))
+    with pytest.raises(TypeError, match="floating-point"):
+        bjax.final_scores(x, options, guidance=jnp.zeros((3, 2, 8), dtype=jnp.int32))
+    with pytest.raises(ValueError, match="guidance_scale"):
+        bjax.final_scores(x, options, guidance_scale=2.0)
+
+
+@pytest.mark.parametrize("shape", [(5, 3, 11), (2, 5, 3, 11)])
 def test_from_logits_matches_torch(shape):
     x = np.random.default_rng(3).normal(size=shape).astype(np.float32) * 3.0
     options = BeamOptions(beam_size=3, eos_token=2, length_penalty_alpha=0.4)
