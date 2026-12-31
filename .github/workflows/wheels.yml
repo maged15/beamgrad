@@ -103,7 +103,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        # macOS arm64: macos-14 was retired on 2026-11-02, and PyTorch 2.4+ has no
+        # macOS x86_64 wheels, so the wheel is built on the arm64 image.
+        os: [macos-15, windows-latest]
         torch: ["2.13", "2.14"]
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
