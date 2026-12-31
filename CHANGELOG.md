@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.4.0 (2026-12-31)
+
+Guided beam search: token-level value or verifier guidance inside the
+differentiable search. The C ABI is unchanged (version 10): the guidance is
+added to the rows in Python, so the native backends are untouched.
+
+### Added
+
+- `guidance` and `guidance_scale` on `final_scores`, `decode`, `search` and
+  `beamgrad.jax.final_scores`: guidance scores with the same shape as
+  `log_probs` (a token-level value model's scores, a process reward model's
+  log-potentials, or a log-prior) are added to the log-probabilities before
+  the search, `z = log_probs + guidance_scale * guidance` in float32. The
+  forward pass is the exact hard search on `z` (same EOS handling, length
+  penalty, constraints and tie order), so it equals `final_scores(z,
+  options)` bit for bit and a zero guide is a no-op. The backward pass is
+  the path gradient on `z`, so the gradient reaches both `log_probs` and
+  `guidance` (`guidance_scale / penalty(length)` per step on the beam's
+  path). `from_logits=True` with a guide raises `ValueError` (normalise
+  first); `-inf` in a guide forbids a token.
+- `beam_search(..., guidance_fn=..., guidance_scale=...)`: per-step guidance
+  scores computed from the same `BeamState` right after `step_fn` (e.g. a
+  value head over the hidden state the rows came from). The search ranks
+  `rows + guidance_scale * guidance_fn(beams)`, and `step_log_probs` keep
+  the guided rows, so `losses` and `estimators` read the rows the trace came
+  from (all of them work on guided results). Not combinable with
+  `rescore_fn`.
+- `experiments/guided-search`: a synthetic check (all 121 prompts of mod-11
+  addition; a GRU generator trained on 200 examples; a token-level value
+  model trained on outcome labels). Guided beam search beat plain beam
+  search on 8/8 seeds at `guidance_scale` 1, 2 and 4: 0.823 → 0.968 at
+  scale 4 (mean gain +14.5 points). The README states what the toy does and
+  does not show.
+
+### Documentation
+
+- `docs/algorithm.md`: "Guidance scores" — the guided rows are the search's
+  input, the forward pass is the exact hard search on `z`, and the backward
+  pass is the path gradient on `z` (to both `log_probs` and `guidance`).
+- `docs/training.md`: "Guided decoding" — a value-head example, choosing the
+  scale on validation data, training a guide through the search, and what it
+  does not do.
+- `docs/python.md`, `README.md`, the package docstring: the new arguments and
+  a guided-decoding section. The repository description, topics and PyPI
+  keywords now cover guided and verifier decoding.
+
 ## 2.3.0 (2026-09-26)
 
 Fixes and improvements from running beamgrad 2.2.0 on a real LLM:
