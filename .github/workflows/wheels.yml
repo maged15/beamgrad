@@ -103,7 +103,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest]
+        # x86_64 macOS: macos-14 was retired on 2026-11-02; macos-15-intel is the Intel image.
+        os: [macos-15-intel, windows-latest]
         torch: ["2.13", "2.14"]
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
