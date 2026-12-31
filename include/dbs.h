@@ -50,7 +50,7 @@ extern "C" {
 
 #define DBS_ABI_VERSION 10
 #define DBS_VERSION_MAJOR 2
-#define DBS_VERSION_MINOR 3
+#define DBS_VERSION_MINOR 4
 #define DBS_VERSION_PATCH 0
 
 #define DBS_OK 0
